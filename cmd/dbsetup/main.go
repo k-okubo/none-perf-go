@@ -9,32 +9,39 @@ import (
 	"log"
 	"strings"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/go-sql-driver/mysql"
 
 	"none-perf-go/internal/dbconfig"
 )
 
-const schemaSQL = `
-DROP TABLE IF EXISTS follows;
-DROP TABLE IF EXISTS users;
+// schemaStatements holds one statement per element: the mysql driver
+// rejects multiple statements per Exec unless multiStatements is enabled.
+var schemaStatements = []string{
+	`DROP TABLE IF EXISTS follows`,
+	`DROP TABLE IF EXISTS users`,
 
-CREATE TABLE users (
-    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name        TEXT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+	`CREATE TABLE users (
+	    id          BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+	    name        TEXT NOT NULL,
+	    created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	    updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+	) ENGINE=InnoDB`,
 
-CREATE TABLE follows (
-    id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    followee_user_id   BIGINT NOT NULL REFERENCES users(id),
-    follower_user_id   BIGINT NOT NULL REFERENCES users(id),
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX idx_follows_followee_user_id ON follows (followee_user_id);
-`
+	// FKs must be table-level constraints: MySQL silently ignores
+	// column-level REFERENCES clauses. The followee FK reuses
+	// idx_follows_followee_user_id; MySQL auto-creates an index for the
+	// follower FK.
+	`CREATE TABLE follows (
+	    id                 BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+	    followee_user_id   BIGINT NOT NULL,
+	    follower_user_id   BIGINT NOT NULL,
+	    created_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	    updated_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+	    INDEX idx_follows_followee_user_id (followee_user_id),
+	    CONSTRAINT fk_follows_followee FOREIGN KEY (followee_user_id) REFERENCES users (id),
+	    CONSTRAINT fk_follows_follower FOREIGN KEY (follower_user_id) REFERENCES users (id)
+	) ENGINE=InnoDB`,
+}
 
 func main() {
 	ctx := context.Background()
@@ -44,40 +51,31 @@ func main() {
 		log.Fatalf("create database: %v", err)
 	}
 
-	db, err := sql.Open("pgx", cfg.DSN())
+	db, err := sql.Open("mysql", cfg.DSN())
 	if err != nil {
 		log.Fatalf("open %s: %v", cfg.DBName, err)
 	}
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
-		log.Fatalf("create schema: %v", err)
+	for _, stmt := range schemaStatements {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			log.Fatalf("create schema: %v (statement: %.40s...)", err, stmt)
+		}
 	}
 
 	log.Printf("database %q ready: users, follows tables created", cfg.DBName)
 }
 
 func createDatabaseIfNotExists(ctx context.Context, cfg dbconfig.Config) error {
-	admin, err := sql.Open("pgx", cfg.DSNWithDB("postgres"))
+	admin, err := sql.Open("mysql", cfg.DSNNoDB())
 	if err != nil {
 		return err
 	}
 	defer admin.Close()
 
-	var exists bool
-	err = admin.QueryRowContext(ctx,
-		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", cfg.DBName,
-	).Scan(&exists)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
-
 	// Database names can't be passed as bound parameters; quote the
 	// identifier ourselves since it cannot be parameterized in DDL.
-	quoted := `"` + strings.ReplaceAll(cfg.DBName, `"`, `""`) + `"`
-	_, err = admin.ExecContext(ctx, "CREATE DATABASE "+quoted)
+	quoted := "`" + strings.ReplaceAll(cfg.DBName, "`", "``") + "`"
+	_, err = admin.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+quoted)
 	return err
 }

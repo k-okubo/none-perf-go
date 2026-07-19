@@ -12,7 +12,7 @@ import (
 
 // queryTimeout bounds how long a single request's DB calls may hold a
 // pooled connection, independent of the client's own connection lifetime.
-// Without this, a hung Postgres query would hold its pooled connection
+// Without this, a hung MySQL query would hold its pooled connection
 // indefinitely, shrinking the pool available to every other request.
 const queryTimeout = 5 * time.Second
 
@@ -21,9 +21,9 @@ const queryTimeout = 5 * time.Second
 // shared across all goroutines spawned by the HTTP server.
 type App struct {
 	DB              *sql.DB
-	StmtFollowerIDs *sql.Stmt // SELECT follower_user_id FROM follows WHERE followee_user_id = $1
-	StmtUserByID    *sql.Stmt // SELECT id, name FROM users WHERE id = $1
-	StmtJoined      *sql.Stmt // SELECT u.id, u.name FROM follows f JOIN users u ... WHERE f.followee_user_id = $1
+	StmtFollowerIDs *sql.Stmt // SELECT follower_user_id FROM follows WHERE followee_user_id = ?
+	StmtUserByID    *sql.Stmt // SELECT id, name FROM users WHERE id = ?
+	StmtJoined      *sql.Stmt // SELECT u.id, u.name FROM follows f JOIN users u ... WHERE f.followee_user_id = ?
 }
 
 type follower struct {

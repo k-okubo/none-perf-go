@@ -1,6 +1,6 @@
 # none-perf-go
 
-N+1問題（`follows`への範囲SELECT + `users`への主キーSELECTをN回）と、JOINによる単一クエリの性能差を実測するための検証用Webアプリ。PostgreSQLを使用する。
+N+1問題（`follows`への範囲SELECT + `users`への主キーSELECTをN回）と、JOINによる単一クエリの性能差を実測するための検証用Webアプリ。MySQLを使用する。
 
 ## テーブル
 
@@ -11,16 +11,15 @@ N+1問題（`follows`への範囲SELECT + `users`への主キーSELECTをN回）
 
 ## 接続先の設定（環境変数）
 
-すべてのコマンド（`dbsetup` / `seed` / `server`）が共通で読む。libpq標準の環境変数名を使うため、`psql`での動作確認時にもそのまま使い回せる。
+すべてのコマンド（`dbsetup` / `seed` / `server`）が共通で読む。
 
 | 変数 | 既定値 |
 |---|---|
-| `PGHOST` | `127.0.0.1` |
-| `PGPORT` | `5432` |
-| `PGUSER` | `postgres` |
-| `PGPASSWORD` | `postgres` |
-| `PGDATABASE` | `none_perf` |
-| `PGSSLMODE` | `disable` |
+| `MYSQL_HOST` | `127.0.0.1` |
+| `MYSQL_PORT` | `3306` |
+| `MYSQL_USER` | `root` |
+| `MYSQL_PASSWORD` | `password` |
+| `MYSQL_DATABASE` | `none_perf` |
 | `DB_MAX_OPEN_CONNS` | `20` |
 
 `DB_MAX_OPEN_CONNS`は`cmd/server`のみが使う（`database/sql`コネクションプールの`MaxOpenConns`/`MaxIdleConns`に同値で設定される）。負荷テストの同時実行数(`-c`等)に応じて調整する。
@@ -28,7 +27,7 @@ N+1問題（`follows`への範囲SELECT + `users`への主キーSELECTをN回）
 例: 別のホストに向ける場合
 
 ```bash
-export PGHOST=db.example.com PGPORT=5432 PGUSER=app PGPASSWORD=secret PGDATABASE=none_perf
+export MYSQL_HOST=db.example.com MYSQL_PORT=3306 MYSQL_USER=app MYSQL_PASSWORD=secret MYSQL_DATABASE=none_perf
 ```
 
 ## 使い方
@@ -54,7 +53,7 @@ go run ./cmd/seed -users=1000 -followers-per-user=20
 | `-users` | 作成するユーザー数 N（1以上） | 必須 |
 | `-followers-per-user` | ユーザー1人あたりのフォロワー数 M（0以上） | 必須 |
 
-大量データでもメモリに溜め込まず`COPY`でストリーミング投入するので、N・Mを大きくしても安全（例: `-users=20000 -followers-per-user=50` で`follows`約100万行）。
+大量データでもメモリに溜め込まず、10000行ごとの複数行`INSERT`（テーブルごとに1トランザクション）でバッチ投入するので、N・Mを大きくしても安全（例: `-users=20000 -followers-per-user=50` で`follows`約100万行）。
 
 ### 3. サーバー起動（`cmd/server`）
 
@@ -65,7 +64,7 @@ go run ./cmd/server
 - リスンポートは環境変数 `PORT`（既定 `8080`）。
 - 起動時に3本のSQLを`Prepare`し、リクエストごとに同じPrepared Statementを再利用する。
 - DBコネクションプールは`DB_MAX_OPEN_CONNS`(既定20)で`MaxOpenConns`/`MaxIdleConns`を同値に設定している。同時実行数がこれを超えると、新規リクエストはプールに空きができるまで待たされる（Goのgoroutineスケジューラ自体は1リクエストのDB待ちが他リクエストを止める原因にはならないが、プールサイズが小さすぎるとここで滞りが発生する）。`/simple`はリクエスト1件あたりN回のクエリを逐次実行するため、`/joined`よりずっと少ない同時実行数でこのプール待ちに到達しやすい。
-- 各DBクエリには5秒のタイムアウトを設定している（Postgres側のハングでコネクションが無期限に専有されるのを防ぐための安全弁）。
+- 各DBクエリには5秒のタイムアウトを設定している（MySQL側のハングでコネクションが無期限に専有されるのを防ぐための安全弁）。
 
 #### `GET /simple?range=X` — N+1パターン
 

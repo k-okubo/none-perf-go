@@ -4,17 +4,24 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"flag"
 	"fmt"
 	"log"
 	"math/rand/v2"
 	"os"
+	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	_ "github.com/go-sql-driver/mysql"
 
 	"none-perf-go/internal/dbconfig"
 )
+
+// batchSize is the number of rows per multi-row INSERT. follows uses 2
+// placeholders per row (20000 per batch), well under MySQL's 65535
+// prepared-statement placeholder limit.
+const batchSize = 10000
 
 func main() {
 	users := flag.Int("users", 0, "number of users to create (N, required, >= 1)")
@@ -30,62 +37,93 @@ func main() {
 	ctx := context.Background()
 	cfg := dbconfig.FromEnv()
 
-	conn, err := pgx.Connect(ctx, cfg.DSN())
+	db, err := sql.Open("mysql", cfg.DSN())
 	if err != nil {
+		log.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+	if err := db.PingContext(ctx); err != nil {
 		log.Fatalf("connect: %v", err)
 	}
-	defer conn.Close(ctx)
 
 	start := time.Now()
 
-	usersCopied, err := conn.CopyFrom(ctx,
-		pgx.Identifier{"users"}, []string{"name"},
-		pgx.CopyFromFunc(usersSource(n)),
-	)
+	usersInserted, err := seedUsers(ctx, db, n)
 	if err != nil {
 		log.Fatalf("seed users: %v", err)
 	}
 
-	followsCopied, err := conn.CopyFrom(ctx,
-		pgx.Identifier{"follows"}, []string{"followee_user_id", "follower_user_id"},
-		pgx.CopyFromFunc(followsSource(n, m)),
-	)
+	followsInserted, err := seedFollows(ctx, db, n, m)
 	if err != nil {
 		log.Fatalf("seed follows: %v", err)
 	}
 
-	log.Printf("seeded users=%d follows=%d elapsed=%s", usersCopied, followsCopied, time.Since(start).Round(time.Millisecond))
+	log.Printf("seeded users=%d follows=%d elapsed=%s", usersInserted, followsInserted, time.Since(start).Round(time.Millisecond))
 }
 
-// usersSource generates rows {name} for user_1..user_n, relying on the
-// users.id IDENTITY column (and a table freshly recreated by dbsetup) to
-// assign ids 1..n in insertion order without needing to read them back.
-func usersSource(n int) func() ([]any, error) {
-	i := 0
-	return func() ([]any, error) {
-		if i >= n {
-			return nil, nil
-		}
-		i++
-		return []any{fmt.Sprintf("user_%d", i)}, nil
+// seedUsers inserts names user_1..user_n in batched multi-row INSERTs
+// inside a single transaction. The transaction pins one connection, so on
+// a table freshly recreated by dbsetup the AUTO_INCREMENT column assigns
+// ids 1..n in insertion order without needing to read them back.
+func seedUsers(ctx context.Context, db *sql.DB, n int) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
 	}
+	defer tx.Rollback()
+
+	var inserted int64
+	args := make([]any, 0, batchSize)
+	for offset := 0; offset < n; offset += batchSize {
+		count := min(batchSize, n-offset)
+		args = args[:0]
+		for i := 0; i < count; i++ {
+			args = append(args, fmt.Sprintf("user_%d", offset+i+1))
+		}
+		query := "INSERT INTO users (name) VALUES " + placeholderRows(count, 1)
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return 0, err
+		}
+		inserted += int64(count)
+	}
+	return inserted, tx.Commit()
 }
 
-// followsSource generates n*m rows {followee_user_id, follower_user_id}: m
+// seedFollows inserts n*m rows {followee_user_id, follower_user_id}: m
 // rows per followee (1..n), each with a uniformly random follower in
 // [1, n]. No self-follow exclusion or de-duplication, as this data only
 // needs to exercise the query patterns under test, not model a realistic
 // social graph.
-func followsSource(n, m int) func() ([]any, error) {
-	total := n * m
-	i := 0
-	return func() ([]any, error) {
-		if i >= total {
-			return nil, nil
-		}
-		followeeID := i/m + 1
-		followerID := rand.IntN(n) + 1
-		i++
-		return []any{followeeID, followerID}, nil
+func seedFollows(ctx context.Context, db *sql.DB, n, m int) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
 	}
+	defer tx.Rollback()
+
+	total := n * m
+	var inserted int64
+	args := make([]any, 0, 2*batchSize)
+	for offset := 0; offset < total; offset += batchSize {
+		count := min(batchSize, total-offset)
+		args = args[:0]
+		for i := 0; i < count; i++ {
+			followeeID := (offset+i)/m + 1
+			followerID := rand.IntN(n) + 1
+			args = append(args, followeeID, followerID)
+		}
+		query := "INSERT INTO follows (followee_user_id, follower_user_id) VALUES " + placeholderRows(count, 2)
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return 0, err
+		}
+		inserted += int64(count)
+	}
+	return inserted, tx.Commit()
+}
+
+// placeholderRows returns "(?,...),(?,...),..." for rows rows of cols
+// placeholders each.
+func placeholderRows(rows, cols int) string {
+	row := "(?" + strings.Repeat(",?", cols-1) + ")"
+	return row + strings.Repeat(","+row, rows-1)
 }

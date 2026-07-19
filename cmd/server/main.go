@@ -12,7 +12,7 @@ import (
 	"os"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/go-sql-driver/mysql"
 
 	"none-perf-go/internal/dbconfig"
 )
@@ -20,14 +20,14 @@ import (
 func main() {
 	cfg := dbconfig.FromEnv()
 
-	db, err := sql.Open("pgx", cfg.DSN())
+	db, err := sql.Open("mysql", cfg.DSN())
 	if err != nil {
 		log.Fatalf("open %s: %v", cfg.DBName, err)
 	}
 	defer db.Close()
 
 	// Bound the pool so a request burst can't open unlimited connections
-	// to Postgres, and keep idle connections warm (MaxIdleConns ==
+	// to MySQL, and keep idle connections warm (MaxIdleConns ==
 	// MaxOpenConns) so they aren't closed and their server-side prepared
 	// statements lost between bursts. ConnMaxLifetime/ConnMaxIdleTime are
 	// left unlimited: this is a long-running benchmark server, not a
@@ -45,12 +45,12 @@ func main() {
 
 	ctx := context.Background()
 	stmtFollowerIDs, err := db.PrepareContext(ctx,
-		"SELECT follower_user_id FROM follows WHERE followee_user_id = $1")
+		"SELECT follower_user_id FROM follows WHERE followee_user_id = ?")
 	if err != nil {
 		log.Fatalf("prepare follower ids statement: %v", err)
 	}
 	stmtUserByID, err := db.PrepareContext(ctx,
-		"SELECT id, name FROM users WHERE id = $1")
+		"SELECT id, name FROM users WHERE id = ?")
 	if err != nil {
 		log.Fatalf("prepare user by id statement: %v", err)
 	}
@@ -58,7 +58,7 @@ func main() {
 		SELECT u.id, u.name
 		FROM follows f
 		JOIN users u ON u.id = f.follower_user_id
-		WHERE f.followee_user_id = $1`)
+		WHERE f.followee_user_id = ?`)
 	if err != nil {
 		log.Fatalf("prepare joined statement: %v", err)
 	}
